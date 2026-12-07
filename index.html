@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" type="image/png" href="icon-192.png">
 <link rel="manifest" href="manifest.webmanifest">
-<title>KMR SnagWise – demo</title>
+<title>KMR SnagWise</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Exo+2:wght@700;800&family=Montserrat:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -146,7 +146,6 @@ table.sch th{font-size:13px;color:var(--muted);border-top:0}
   <span class="sync" id="sync" title="Where your inspections are saved"><i></i><span>On this device</span></span>
   <button class="iconbtn" id="setBtn" aria-label="Settings"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
 </header>
-<div class="demo">Demo version · everything you enter stays in this browser only</div>
 <main id="app"><div class="card" style="margin-top:20px;text-align:center"><h2 style="margin-top:0">Open this in your web browser</h2><p class="sub" style="margin:0">You're seeing a preview, which can't run the app. Loading… If nothing appears, open this page in Safari or Chrome.</p></div></main>
 <noscript><p style="padding:16px;text-align:center">This demo needs JavaScript. Please open it in Safari, Chrome or Edge.</p></noscript>
 <div id="modal"></div>
@@ -304,38 +303,58 @@ async function putMeta(k,v){mem.meta.set(k,v);await tx('meta','readwrite',s=>s&&
 function allJobs(){return new Promise(res=>{if(!idb)return res([...mem.jobs.values()]);try{const r=idb.transaction('jobs').objectStore('jobs').getAll();r.onsuccess=()=>res(r.result||[]);r.onerror=()=>res([])}catch(e){res([])}})}
 function getMeta(k){return new Promise(res=>{if(!idb)return res(mem.meta.get(k));try{const r=idb.transaction('meta').objectStore('meta').get(k);r.onsuccess=()=>res(r.result);r.onerror=()=>res(undefined)}catch(e){res(undefined)}})}
 
-const cloud={db:null,uid:null,assets:null,col:null,state:'local'};
-let downloads=null,dictation=null;
-function setSync(){const el=$('#sync');el.className='sync'+(cloud.state==='synced'?' ok':cloud.state==='busy'?' busy':'');
- el.querySelector('span').textContent=cloud.state==='synced'?'Synced':cloud.state==='busy'?'Syncing…':cloud.state==='offline'?'Saved on device – sync paused':'On this device'}
+/* ---------- team sync (Netlify function at /api) ---------- */
+const cloud={key:'',state:'local',last:0};
+let downloads=null,dictation=null,pushQ=new Set(),pushing=false,pulling=false;
+function setSync(){const el=$('#sync');if(!el)return;const st=cloud.key?cloud.state:'local';el.className='sync'+(st==='synced'?' ok':st==='busy'?' busy':'');
+ el.querySelector('span').textContent={synced:'Synced',busy:'Syncing…',offline:'Offline – will sync',badkey:'Sync passcode wrong',nosync:'Sync not set up'}[st]||'On this device'}
 const stripJob=j=>JSON.parse(JSON.stringify(j,(k,v)=>k==='data'&&typeof v==='string'&&v.startsWith('data:')?undefined:v));
-const pushQ=new Map();let pushing=false;
-function queuePush(j){if(!cloud.col)return;pushQ.set(j.id,true);clearTimeout(queuePush._t);queuePush._t=setTimeout(runPush,1500)}
-async function runPush(){if(pushing||!cloud.col)return;pushing=true;cloud.state='busy';setSync();
- try{for(const id of [...pushQ.keys()]){pushQ.delete(id);const j=S.jobs.find(x=>x.id===id);if(!j)continue;
-  if(cloud.assets){for(const p of allPhotos(j)){if(!p.url&&p.data){try{const b=await (await fetch(p.data)).blob();const a=await cloud.assets.upload(b);p.url=a.url;p.assetId=a.id}catch(e){}}}await putJob(j)}
-  const body=stripJob(j);if(JSON.stringify(body).length>250000)continue;
-  await cloud.col.doc('job_'+j.id).set({job:body,updatedAt:j.updatedAt})}
-  if(S.settingsDirty){S.settingsDirty=false;await cloud.col.doc('settings').set({settings:S.settings})}
-  cloud.state='synced'}catch(e){cloud.state='offline'}
- pushing=false;setSync();if(pushQ.size)setTimeout(runPush,2000)}
+async function api(path,opts={}){const r=await fetch('/api/'+path,Object.assign({},opts,{headers:Object.assign({'x-sync-key':cloud.key},opts.headers||{}),cache:'no-store'}));
+ if(r.status===401){cloud.state='badkey';throw Object.assign(new Error('passcode'),{code:'badkey'})}
+ if(r.status===503||r.status===404&&path==='ping'){cloud.state='nosync';throw Object.assign(new Error('nosync'),{code:'nosync'})}
+ if(!r.ok)throw Object.assign(new Error('http '+r.status),{code:'http'});return r}
+const saveQ=()=>putMeta('pushQ',[...pushQ]);
+function queuePush(j){if(!cloud.key)return;pushQ.add(j.id);saveQ();clearTimeout(queuePush._t);queuePush._t=setTimeout(runPush,1200)}
+function queueDelete(j){if(!cloud.key)return;pushQ.delete(j.id);pushQ.add('del:'+j.id);allPhotos(j).forEach(p=>{if(p.remote)pushQ.add('ph:'+p.id)});saveQ();clearTimeout(queuePush._t);queuePush._t=setTimeout(runPush,600)}
+async function runPush(){if(pushing||!cloud.key)return;if(!pushQ.size&&!S.settingsDirty)return;pushing=true;cloud.state='busy';setSync();
+ try{for(const item of [...pushQ]){
+   if(item.startsWith('del:')){await api('jobs/'+item.slice(4),{method:'PUT',body:JSON.stringify({deleted:true,updatedAt:Date.now()})})}
+   else if(item.startsWith('ph:')){await api('photos/'+item.slice(3),{method:'DELETE'})}
+   else{const j=S.jobs.find(x=>x.id===item);if(j){
+    for(const p of allPhotos(j)){if(!p.remote&&p.data){const b=await (await fetch(p.data)).blob();await api('photos/'+p.id,{method:'PUT',headers:{'content-type':b.type||'image/jpeg'},body:b});p.remote=true}}
+    await putJob(j);await api('jobs/'+j.id,{method:'PUT',body:JSON.stringify({job:stripJob(j),updatedAt:j.updatedAt})})}}
+   pushQ.delete(item);saveQ()}
+  if(S.settingsDirty){S.settingsDirty=false;await api('settings',{method:'PUT',body:JSON.stringify({settings:S.settings,updatedAt:S.settings.updatedAt||Date.now()})})}
+  cloud.state='synced';cloud.last=Date.now()}
+ catch(e){if(!e.code||e.code==='http')cloud.state='offline';clearTimeout(runPush._r);runPush._r=setTimeout(runPush,20000)}
+ pushing=false;setSync()}
+async function hydratePhotos(j){let n=0;for(const p of allPhotos(j)){if(p.remote&&!p.data){try{const r=await api('photos/'+p.id);const b=await r.blob();p.data=await new Promise(res=>{const f=new FileReader();f.onload=()=>res(f.result);f.readAsDataURL(b)});n++}catch(e){if(e.code)break}}}if(n)await putJob(j);return n}
+async function pull(){if(!cloud.key||pulling)return;pulling=true;if(cloud.state!=='badkey')cloud.state='busy';setSync();
+ try{const r=await api('all');const {jobs,settings}=await r.json();let changed=false;const seen=new Set();
+  for(const rec of jobs||[]){if(!rec||!rec.id)continue;seen.add(rec.id);const lj=S.jobs.find(x=>x.id===rec.id);const pending=pushQ.has(rec.id);
+   if(rec.deleted){if(lj&&!pending&&(lj.updatedAt||0)<=rec.updatedAt){S.jobs=S.jobs.filter(x=>x!==lj);await delJobLocal(lj.id);changed=true}continue}
+   const rj=rec.job;if(!rj||!Array.isArray(rj.snags)||!Array.isArray(rj.rooms))continue;
+   if(!lj){if(!pushQ.has('del:'+rj.id)){S.jobs.push(rj);await putJob(rj);changed=true}}
+   else if((rec.updatedAt||0)>(lj.updatedAt||0)&&!pending){const local=new Map(allPhotos(lj).map(p=>[p.id,p.data]));allPhotos(rj).forEach(p=>{if(local.get(p.id))p.data=local.get(p.id)});Object.keys(lj).forEach(k=>delete lj[k]);Object.assign(lj,rj);await putJob(lj);changed=true}
+   else if((lj.updatedAt||0)>(rec.updatedAt||0))pushQ.add(lj.id)}
+  S.jobs.forEach(j=>{if(!seen.has(j.id))pushQ.add(j.id)});saveQ();
+  if(settings&&settings.settings&&(settings.updatedAt||0)>(S.settings.updatedAt||0)){S.settings=Object.assign(defaultSettings(),settings.settings,{updatedAt:settings.updatedAt});await putMeta('settings',S.settings);changed=true}
+  else if(!settings&&S.settings.updatedAt)S.settingsDirty=true;
+  cloud.state='synced';cloud.last=Date.now();setSync();if(changed&&!modal.innerHTML)render();
+  for(const j of S.jobs){if(await hydratePhotos(j)&&!modal.innerHTML&&S.view.jobId===j.id)render()}
+  if(pushQ.size||S.settingsDirty)runPush()}
+ catch(e){if(!e.code||e.code==='http')cloud.state='offline';setSync()}
+ pulling=false}
+async function connectSync(key){cloud.key=key;try{await api('ping');await putMeta('syncKey',key);S.jobs.forEach(j=>pushQ.add(j.id));if(S.settings.updatedAt)S.settingsDirty=true;saveQ();await pull();return 'ok'}
+ catch(e){const c=e.code||'offline';cloud.key='';cloud.state='local';setSync();return c}}
+async function disconnectSync(){cloud.key='';cloud.state='local';pushQ.clear();await putMeta('syncKey','');await putMeta('pushQ',[]);setSync()}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')pull()});
+addEventListener('online',()=>{runPush();pull()});
+setInterval(()=>{if(document.visibilityState==='visible')pull()},60000);
 async function initCloud(){
- if(!(window.claude&&typeof window.claude.use==='function'))return;
- try{const [db,user,assets,dl,dic]=await Promise.all(['db','user','assets','downloads','dictation'].map(n=>window.claude.use(n).catch(()=>null)));
-  downloads=dl;dictation=dic;render();
-  if(!db||!user)return;const id=await user.id();if(!id)return;
-  cloud.db=db;cloud.uid=id;cloud.assets=assets;cloud.col=db.collection('data/users/'+id);cloud.state='busy';setSync();
-  const snap=await Promise.race([cloud.col.get(),new Promise((_,r)=>setTimeout(()=>r('timeout'),10000))]);
-  let changed=false;
-  for(const d of snap.docs){const v=d.data()||{};
-   if(d.id==='settings'&&v.settings){const loc=S.settings;if(!S.settingsTouched){S.settings=Object.assign({},defaultSettings(),v.settings);if(loc.logo&&!S.settings.logo)S.settings.logo=loc.logo;await putMeta('settings',S.settings);changed=true}}
-   else if(d.id.startsWith('job_')&&v.job){const rj=v.job;const lj=S.jobs.find(x=>x.id===rj.id);
-    if(!lj){S.jobs.push(rj);await putJob(rj);changed=true}
-    else if((rj.updatedAt||0)>(lj.updatedAt||0)){const local=new Map(allPhotos(lj).map(p=>[p.id,p.data]));allPhotos(rj).forEach(p=>{if(local.get(p.id))p.data=local.get(p.id)});Object.assign(lj,rj);await putJob(lj);changed=true}
-    else if((lj.updatedAt||0)>(rj.updatedAt||0))queuePush(lj)}}
-  const remoteIds=new Set(snap.docs.map(d=>d.id));S.jobs.forEach(j=>{if(!remoteIds.has('job_'+j.id))queuePush(j)});
-  cloud.state='synced';setSync();if(changed)render()}
- catch(e){if(cloud.col){cloud.state='offline';setSync()}}}
+ if(window.claude&&typeof window.claude.use==='function'){try{const [dl,dic]=await Promise.all(['downloads','dictation'].map(n=>window.claude.use(n).catch(()=>null)));downloads=dl;dictation=dic;render()}catch(e){}}
+ const k=await getMeta('syncKey');const q=await getMeta('pushQ');if(Array.isArray(q))q.forEach(x=>pushQ.add(x));
+ if(k){cloud.key=k;setSync();pull()}}
 
 /* ---------- state ---------- */
 const defaultSettings=()=>({company:'KMR SnagWise',inspector:'',credentials:'',phone:'',email:'',web:'',logo:'',reviewDays:30,
@@ -344,7 +363,7 @@ const S={jobs:[],settings:defaultSettings(),view:{name:'home'},settingsDirty:fal
 const job=()=>S.jobs.find(j=>j.id===S.view.jobId);
 const allPhotos=j=>j.snags.flatMap(s=>[...(s.photos||[]),...(s.fixPhotos||[])]);
 async function save(j,quiet){j.updatedAt=Date.now();await putJob(j);queuePush(j);if(!quiet)render()}
-async function saveSettings(){S.settingsDirty=true;S.settingsTouched=true;await putMeta('settings',S.settings);if(cloud.col){clearTimeout(queuePush._t);queuePush._t=setTimeout(runPush,800)}}
+async function saveSettings(){S.settings.updatedAt=Date.now();S.settingsDirty=true;await putMeta('settings',S.settings);if(cloud.key){clearTimeout(queuePush._t);queuePush._t=setTimeout(runPush,800)}}
 function makeRooms(names){return names.map(n=>({id:uid(),name:n,kind:ROOMKIND(n),checks:{}}))}
 const roomEls=r=>EL[r.kind]||EL.base;
 function coverage(j){let t=0,c=0;j.rooms.forEach(r=>{const els=roomEls(r);t+=els.length;c+=els.filter(e=>r.checks[e]).length});return{t,c,p:t?Math.round(c/t*100):0,unvisited:j.rooms.filter(r=>!Object.keys(r.checks).length&&!j.snags.some(s=>s.roomId===r.id))}}
@@ -513,13 +532,18 @@ function renderSettings(){const st=S.settings;
  <label class="f" for="s_reviewDays">Developer response period (days)</label><input class="in" id="s_reviewDays" type="number" min="1" value="${esc(st.reviewDays)}">
  <label class="f">Logo</label><div class="row">${st.logo?`<img src="${esc(st.logo)}" alt="Logo" style="height:56px;border-radius:8px;background:#fff;padding:4px">`:''}<button class="btn small" id="logo">${st.logo?'Change':'Upload'} logo</button>${st.logo?'<button class="btn small ghost" id="nologo">Remove</button>':''}</div>
  <label class="f" for="s_disclaimer">Report limitations text</label><textarea class="in" id="s_disclaimer" style="min-height:130px">${esc(st.disclaimer)}</textarea></div>
- <h2>Your data</h2><div class="card stack"><p class="meta" style="margin:0">${cloud.col?'Inspections are saved on this device and synced privately to your Claude account, so they appear on your other devices. Nobody else can see them.':'Inspections are saved on this device only. Open the app while signed in to Claude to sync between devices.'}</p>
+ <h2>Team sync</h2><div class="card stack" id="syncCard">${cloud.key?`<p style="margin:0"><b>${cloud.state==='badkey'?'The sync passcode has changed. Disconnect and enter the new one.':'This device is connected to KMR team sync.'}</b></p><p class="meta" style="margin:0">Inspections, photos and these settings are shared with every device that uses the team passcode. You can keep working offline; changes upload when you have signal.${cloud.last?' Last synced '+new Date(cloud.last).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})+'.':''}${pushQ.size?' '+pushQ.size+' change'+(pushQ.size>1?'s':'')+' waiting to upload.':''}</p><div class="row"><button class="btn grow" id="syncNow">Sync now</button><button class="btn ghost grow" id="syncOff">Disconnect this device</button></div>`
+ :`<p class="meta" style="margin:0">Inspections are saved on this device only. Enter the KMR team passcode to share jobs between phones, tablets and computers.</p><label class="f" for="syncKey" style="margin-top:4px">Team passcode</label><input class="in" id="syncKey" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false"><button class="btn primary" id="syncOn">Connect</button><p class="meta" id="syncMsg" style="margin:0" role="status"></p>`}</div>
+ <h2>Backup</h2><div class="card stack"><p class="meta" style="margin:0">A backup file is a copy of every inspection on this device, with photos.</p>
  <div class="row"><button class="btn grow" id="backup">Download backup</button><button class="btn grow" id="restore">Restore from backup</button></div></div>`;
  $('#back').onclick=()=>go({name:'home'});
  ['company','inspector','credentials','phone','email','web','reviewDays','disclaimer'].forEach(k=>{const i=$('#s_'+k);i.onchange=()=>{st[k]=k==='reviewDays'?Math.max(1,parseInt(i.value)||30):i.value;saveSettings();toast('Saved')}});
  $('#logo').onclick=()=>{$('#logoIn').value='';$('#logoIn').click()};const nl=$('#nologo');if(nl)nl.onclick=async()=>{st.logo='';await saveSettings();render()};
  $('#backup').onclick=()=>saveFile('KMR SnagWise backup '+today()+'.json',JSON.stringify({app:'kmr-snagwise',v:1,settings:st,jobs:S.jobs}));
- $('#restore').onclick=()=>{$('#restoreIn').value='';$('#restoreIn').click()}}
+ $('#restore').onclick=()=>{$('#restoreIn').value='';$('#restoreIn').click()};
+ const sn=$('#syncNow');if(sn)sn.onclick=async()=>{sn.disabled=true;await runPush();await pull();render()};
+ const so=$('#syncOff');if(so)so.onclick=()=>confirmSheet('Disconnect this device?',pushQ.size?'Some changes haven\'t uploaded yet and will stay on this device only.':'Inspections already on this device stay here; new changes won\'t be shared.',async()=>{await disconnectSync();render()});
+ const on=$('#syncOn');if(on)on.onclick=async()=>{const k=$('#syncKey').value.trim();const m=$('#syncMsg');if(!k){m.textContent='Enter the passcode first.';return}on.disabled=true;m.textContent='Connecting…';const r=await connectSync(k);if(r==='ok'){toast('Connected to team sync');render()}else{on.disabled=false;m.textContent=r==='badkey'?'That passcode isn\'t right.':r==='nosync'?'Sync isn\'t switched on for this website yet.':'Couldn\'t reach the sync service. Check your connection and try again.'}}}
 
 /* ---------- sheets ---------- */
 const modal=$('#modal');
@@ -549,7 +573,7 @@ function jobSheet(j){const isNew=!j;const d=j||{type:'snag',date:today(),warrant
   Object.assign(o,{type,address:v('address'),plot:v('plot'),date:v('date'),client:v('client'),developer:v('developer'),warranty:$('#j_warranty').value,completion:v('completion'),coastal:$('#j_coastal').checked,notes:v('notes')});
   if(isNew)S.jobs.push(o);closeSheet();await save(o,true);go({name:'job',jobId:o.id,tab:S.view.tab||'rooms'})};
  const dj=$('#delJob');if(dj)dj.onclick=()=>confirmSheet('Delete this inspection?','Its snags and photos will be removed from this device and your synced copy. This can\'t be undone.',async()=>{
-  S.jobs=S.jobs.filter(x=>x.id!==j.id);await delJobLocal(j.id);if(cloud.col){try{await cloud.col.doc('job_'+j.id).delete()}catch(e){}if(cloud.assets)for(const p of allPhotos(j))if(p.assetId)try{await cloud.assets.delete(p.assetId)}catch(e){}}go({name:'home'});toast('Inspection deleted')})})}
+  S.jobs=S.jobs.filter(x=>x.id!==j.id);await delJobLocal(j.id);queueDelete(j);go({name:'home'});toast('Inspection deleted')})})}
 
 function pickRoomThenSnag(j){if(S.view.name==='room')return libSheet(j,S.view.roomId);
  sheet('Which area?',`<div class="list">${j.rooms.map(r=>`<button class="item" data-r="${esc(r.id)}"><span class="t">${esc(r.name)}</span><span class="chev">›</span></button>`).join('')}</div>`,()=>{modal.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>libSheet(j,b.dataset.r))})}
@@ -630,7 +654,7 @@ function annotate(p,done){const prevClose=modal.innerHTML;
  modal.querySelectorAll('[data-tool]').forEach(b=>b.onclick=()=>{tool=b.dataset.tool;modal.querySelectorAll('[data-tool]').forEach(y=>y.setAttribute('aria-pressed',y===b))});
  $('#undo').onclick=()=>{shapes.pop();paint()};paint();
  $('#cancelA').onclick=()=>done();
- $('#doneA').onclick=()=>{if(shapes.length){p.data=cv.toDataURL('image/jpeg',.75);delete p.url;delete p.assetId}done()}})}
+ $('#doneA').onclick=()=>{if(shapes.length){p.data=cv.toDataURL('image/jpeg',.75);delete p.url;delete p.assetId;delete p.remote}done()}})}
 async function toDataUrl(src){const b=await (await fetch(src)).blob();return await new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result);f.readAsDataURL(b)})}
 
 function dictate(btn,ta){if(!dictation)return;
@@ -761,7 +785,7 @@ $('#homeBtn').onclick=()=>go({name:'home'});$('#setBtn').onclick=()=>go({name:'s
 /* ---------- boot ---------- */
 window.addEventListener('error',e=>{if(!S.jobs.length&&app&&!app.dataset.ok){app.innerHTML='<div class="card" style="margin-top:20px"><h2 style="margin-top:0">This browser couldn\'t start the demo</h2><p class="sub" style="margin:0">Please open the file in an up-to-date Safari, Chrome or Edge.</p></div>'}});
 (async()=>{idb=await openIdb();S.jobs=await allJobs();S.jobs.forEach(j=>{j.rooms=j.rooms||[];j.snags=j.snags||[];j.systems=j.systems||{}});
- const st=await getMeta('settings');if(st)S.settings=Object.assign(defaultSettings(),st);setSync();if(!S.jobs.length&&!(await getMeta('demoSeeded'))){await putMeta('demoSeeded',true);await loadSample();go({name:'home'})}else render();initCloud()})();
+ const st=await getMeta('settings');if(st)S.settings=Object.assign(defaultSettings(),st);setSync();render();initCloud()})();
 }
 </script>
 </body>
