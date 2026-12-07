@@ -37,18 +37,24 @@ export async function handle(req, store, wantedPasscode) {
     if (kind === "ping" && method === "GET") return json({ ok: true });
 
     // Everything a device needs in one call: every inspection (or its deletion marker) and the shared settings.
+    // ?since=<server time> returns only what changed after that moment, so routine syncs stay tiny.
     if (kind === "all" && method === "GET") {
+      const since = Number(url.searchParams.get("since")) || 0;
+      const now = Date.now();
       const { blobs } = await store.list({ prefix: "jobs/" });
-      const jobs = (await Promise.all(blobs.map(b => store.get(b.key, { type: "json" })))).filter(Boolean);
-      const settings = await store.get("settings", { type: "json" });
-      return json({ jobs, settings: settings || null });
+      const jobs = (await Promise.all(blobs.map(b => store.get(b.key, { type: "json" }))))
+        .filter(r => r && (r.savedAt || 0) > since);
+      const s = await store.get("settings", { type: "json" });
+      const settings = s && (s.savedAt || 0) > since ? s : null;
+      return json({ jobs, settings, now, full: since === 0 });
     }
 
     if (kind === "jobs" && id) {
       if (method === "PUT") {
         const body = await readJson(req, MAX_JOB);
         const updatedAt = Number(body.updatedAt) || Date.now();
-        const record = body.deleted ? { id, deleted: true, updatedAt } : { id, job: body.job, updatedAt };
+        const savedAt = Date.now();
+        const record = body.deleted ? { id, deleted: true, updatedAt, savedAt } : { id, job: body.job, updatedAt, savedAt };
         if (!record.deleted && (!record.job || record.job.id !== id)) return json({ error: "Job id mismatch" }, 400);
         // Last writer wins, but never let an older copy overwrite a newer one.
         const existing = await store.get("jobs/" + id, { type: "json" });
@@ -60,7 +66,7 @@ export async function handle(req, store, wantedPasscode) {
 
     if (kind === "settings" && method === "PUT") {
       const body = await readJson(req, 512 * 1024);
-      await store.setJSON("settings", { settings: body.settings || {}, updatedAt: Number(body.updatedAt) || Date.now() });
+      await store.setJSON("settings", { settings: body.settings || {}, updatedAt: Number(body.updatedAt) || Date.now(), savedAt: Date.now() });
       return json({ ok: true });
     }
 

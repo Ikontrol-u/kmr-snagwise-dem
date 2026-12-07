@@ -304,7 +304,7 @@ function allJobs(){return new Promise(res=>{if(!idb)return res([...mem.jobs.valu
 function getMeta(k){return new Promise(res=>{if(!idb)return res(mem.meta.get(k));try{const r=idb.transaction('meta').objectStore('meta').get(k);r.onsuccess=()=>res(r.result);r.onerror=()=>res(undefined)}catch(e){res(undefined)}})}
 
 /* ---------- team sync (Netlify function at /api) ---------- */
-const cloud={key:'',state:'local',last:0};
+const cloud={key:'',state:'local',last:0,since:0};
 let downloads=null,dictation=null,pushQ=new Set(),pushing=false,pulling=false;
 function setSync(){const el=$('#sync');if(!el)return;const st=cloud.key?cloud.state:'local';el.className='sync'+(st==='synced'?' ok':st==='busy'?' busy':'');
  el.querySelector('span').textContent={synced:'Synced',busy:'Syncing…',offline:'Offline – will sync',badkey:'Sync passcode wrong',nosync:'Sync not set up'}[st]||'On this device'}
@@ -329,35 +329,36 @@ async function runPush(){if(pushing||!cloud.key)return;if(!pushQ.size&&!S.settin
  catch(e){if(!e.code||e.code==='http')cloud.state='offline';clearTimeout(runPush._r);runPush._r=setTimeout(runPush,20000)}
  pushing=false;setSync()}
 async function hydratePhotos(j){let n=0;for(const p of allPhotos(j)){if(p.remote&&!p.data){try{const r=await api('photos/'+p.id);const b=await r.blob();p.data=await new Promise(res=>{const f=new FileReader();f.onload=()=>res(f.result);f.readAsDataURL(b)});n++}catch(e){if(e.code)break}}}if(n)await putJob(j);return n}
-async function pull(){if(!cloud.key||pulling)return;pulling=true;if(cloud.state!=='badkey')cloud.state='busy';setSync();
- try{const r=await api('all');const {jobs,settings}=await r.json();let changed=false;const seen=new Set();
+async function pull(full){if(!cloud.key||pulling)return;pulling=true;if(cloud.state!=='badkey')cloud.state='busy';setSync();
+ try{const since=full?0:cloud.since;const r=await api('all?since='+since);const {jobs,settings,now}=await r.json();let changed=false;const seen=new Set();
   for(const rec of jobs||[]){if(!rec||!rec.id)continue;seen.add(rec.id);const lj=S.jobs.find(x=>x.id===rec.id);const pending=pushQ.has(rec.id);
    if(rec.deleted){if(lj&&!pending&&(lj.updatedAt||0)<=rec.updatedAt){S.jobs=S.jobs.filter(x=>x!==lj);await delJobLocal(lj.id);changed=true}continue}
    const rj=rec.job;if(!rj||!Array.isArray(rj.snags)||!Array.isArray(rj.rooms))continue;
    if(!lj){if(!pushQ.has('del:'+rj.id)){S.jobs.push(rj);await putJob(rj);changed=true}}
    else if((rec.updatedAt||0)>(lj.updatedAt||0)&&!pending){const local=new Map(allPhotos(lj).map(p=>[p.id,p.data]));allPhotos(rj).forEach(p=>{if(local.get(p.id))p.data=local.get(p.id)});Object.keys(lj).forEach(k=>delete lj[k]);Object.assign(lj,rj);await putJob(lj);changed=true}
    else if((lj.updatedAt||0)>(rec.updatedAt||0))pushQ.add(lj.id)}
-  S.jobs.forEach(j=>{if(!seen.has(j.id))pushQ.add(j.id)});saveQ();
+  if(!since)S.jobs.forEach(j=>{if(!seen.has(j.id))pushQ.add(j.id)});saveQ();
   if(settings&&settings.settings&&(settings.updatedAt||0)>(S.settings.updatedAt||0)){S.settings=Object.assign(defaultSettings(),settings.settings,{updatedAt:settings.updatedAt});await putMeta('settings',S.settings);changed=true}
-  else if(!settings&&S.settings.updatedAt)S.settingsDirty=true;
+  else if(!since&&!settings&&S.settings.updatedAt)S.settingsDirty=true;
+  if(now){cloud.since=now-5000;putMeta('syncSince',cloud.since)}
   cloud.state='synced';cloud.last=Date.now();setSync();if(changed&&!modal.innerHTML)render();
   for(const j of S.jobs){if(await hydratePhotos(j)&&!modal.innerHTML&&S.view.jobId===j.id)render()}
   if(pushQ.size||S.settingsDirty)runPush()}
  catch(e){if(!e.code||e.code==='http')cloud.state='offline';setSync()}
  pulling=false}
-async function connectSync(key){cloud.key=key;try{await api('ping');await putMeta('syncKey',key);S.jobs.forEach(j=>pushQ.add(j.id));if(S.settings.updatedAt)S.settingsDirty=true;saveQ();await pull();return 'ok'}
+async function connectSync(key){cloud.key=key;try{await api('ping');await putMeta('syncKey',key);S.jobs.forEach(j=>pushQ.add(j.id));if(S.settings.updatedAt)S.settingsDirty=true;saveQ();await pull(true);return 'ok'}
  catch(e){const c=e.code||'offline';cloud.key='';cloud.state='local';setSync();return c}}
-async function disconnectSync(){cloud.key='';cloud.state='local';pushQ.clear();await putMeta('syncKey','');await putMeta('pushQ',[]);setSync()}
+async function disconnectSync(){cloud.key='';cloud.state='local';cloud.since=0;pushQ.clear();await putMeta('syncKey','');await putMeta('pushQ',[]);await putMeta('syncSince',0);setSync()}
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')pull()});
 addEventListener('online',()=>{runPush();pull()});
-setInterval(()=>{if(document.visibilityState==='visible')pull()},60000);
+setInterval(()=>{if(document.visibilityState==='visible')pull()},120000);
 async function initCloud(){
  if(window.claude&&typeof window.claude.use==='function'){try{const [dl,dic]=await Promise.all(['downloads','dictation'].map(n=>window.claude.use(n).catch(()=>null)));downloads=dl;dictation=dic;render()}catch(e){}}
  const k=await getMeta('syncKey');const q=await getMeta('pushQ');if(Array.isArray(q))q.forEach(x=>pushQ.add(x));
- if(k){cloud.key=k;setSync();pull()}}
+ cloud.since=(await getMeta('syncSince'))||0;if(k){cloud.key=k;setSync();pull()}}
 
 /* ---------- state ---------- */
-const defaultSettings=()=>({company:'KMR SnagWise',inspector:'',credentials:'',phone:'',email:'',web:'',logo:'',reviewDays:30,
+const defaultSettings=()=>({company:'KMR SnagWise',inspector:'',credentials:'',phone:'',email:'',web:'',logo:'',reviewDays:30,photoQ:'high',pdfPhotos:'2',pdfQ:'full',
  disclaimer:'This report records visible defects found during a non-intrusive inspection on the date shown. No floor coverings, fixtures or finishes were lifted or removed, and hidden or inaccessible areas were not inspected. Standards references are given for guidance; the developer\'s warranty provider\'s current standards apply.'});
 const S={jobs:[],settings:defaultSettings(),view:{name:'home'},settingsDirty:false,settingsTouched:false};
 const job=()=>S.jobs.find(j=>j.id===S.view.jobId);
@@ -475,6 +476,9 @@ function tabReport(j,el){const g=S.view.g||'sec',cv=coverage(j),c=jobCounts(j),t
  <p class="meta" style="margin:0">${c.total} defects · ${c.s[1]} P1 · ${c.s[2]} P2 · ${c.s[3]} P3 · ${cv.c}/${cv.t} elements checked across ${j.rooms.length} areas</p>
  ${cv.unvisited.length?`<div class="notice warn" style="margin:0">${cv.unvisited.length} area${cv.unvisited.length>1?'s have':' has'} nothing recorded: ${esc(cv.unvisited.map(r=>r.name).join(', '))}. Check them or remove them before issuing.</div>`:''}
  ${c.nophoto?`<div class="notice warn" style="margin:0">${c.nophoto} P1/P2 defect${c.nophoto>1?'s have':' has'} no photo. The evidence standard needs at least one.</div>`:''}
+ <div class="two"><div><label class="f" for="pdfPhotos" style="margin-top:0">Photo size in the PDF</label><select class="in" id="pdfPhotos">${[['3','Small – 3 per row'],['2','Medium – 2 per row'],['1','Large – 1 per row']].map(([k,n])=>`<option value="${k}" ${S.settings.pdfPhotos===k?'selected':''}>${n}</option>`).join('')}</select></div>
+ <div><label class="f" for="pdfQ" style="margin-top:0">Image quality</label><select class="in" id="pdfQ">${[['full','Full resolution'],['email','Email-friendly (smaller file)']].map(([k,n])=>`<option value="${k}" ${S.settings.pdfQ===k?'selected':''}>${n}</option>`).join('')}</select></div></div>
+ <p class="meta" style="margin:0" id="pdfSize">${pdfSizeNote(j)}</p>
  <button class="btn primary wide" id="pdf">Download PDF report</button>
  <div class="row"><button class="btn grow" id="csv">Developer schedule (CSV)</button><button class="btn grow" id="copy">Copy summary</button></div>
  </div>
@@ -484,7 +488,7 @@ function tabReport(j,el){const g=S.view.g||'sec',cv=coverage(j),c=jobCounts(j),t
  <div class="list">${groupSnags(j,g).map(([k,arr])=>`<div style="padding:10px 16px;background:var(--soft);font-weight:700">${esc(k)} <span class="meta">(${arr.length})</span></div>${arr.map(s=>snagRow(j,s)).join('')}`).join('')||'<div class="empty"><p class="sub">No defects recorded.</p></div>'}</div>`;
  el.querySelectorAll('[data-g]').forEach(b=>b.onclick=()=>{S.view.g=b.dataset.g;render()});
  el.querySelectorAll('[data-snag]').forEach(b=>b.onclick=()=>snagSheet(j,j.snags.find(s=>s.id===b.dataset.snag)));
- $('#pdf').onclick=()=>makePdf(j);$('#csv').onclick=()=>saveFile(fileBase(j)+' schedule.csv',makeCsv(j));$('#sign').onclick=()=>signSheet(j);
+ $('#pdf').onclick=()=>makePdf(j);['pdfPhotos','pdfQ'].forEach(k=>{const el=$('#'+k);el.onchange=async()=>{S.settings[k]=el.value;await saveSettings();$('#pdfSize').textContent=pdfSizeNote(j)}});$('#csv').onclick=()=>saveFile(fileBase(j)+' schedule.csv',makeCsv(j));$('#sign').onclick=()=>signSheet(j);
  $('#copy').onclick=async()=>{try{await navigator.clipboard.writeText(summaryText(j));toast('Summary copied')}catch(e){toast('Copy not allowed here')}}}
 function autoSummary(j){const c=jobCounts(j);const secs=groupSnags(j,'sec').sort((a,b)=>b[1].length-a[1].length).slice(0,3).map(x=>x[0].replace(/^\d+\.\s*/,'').toLowerCase());
  return c.total?`${c.total} defects recorded: ${c.s[1]} P1 urgent, ${c.s[2]} P2 functional and ${c.s[3]} P3 cosmetic. Most items were found in ${secs.join(', ')}.${c.s[1]?' P1 items should be made safe and rectified as a priority.':''}`:'No defects were recorded at the time of inspection.'}
@@ -530,6 +534,7 @@ function renderSettings(){const st=S.settings;
  <div><label class="f" for="s_phone">Phone</label><input class="in" id="s_phone" inputmode="tel" value="${esc(st.phone)}"></div><div><label class="f" for="s_email">Email</label><input class="in" id="s_email" inputmode="email" value="${esc(st.email)}"></div></div>
  <label class="f" for="s_web">Website</label><input class="in" id="s_web" value="${esc(st.web)}">
  <label class="f" for="s_reviewDays">Developer response period (days)</label><input class="in" id="s_reviewDays" type="number" min="1" value="${esc(st.reviewDays)}">
+ <label class="f" for="s_photoQ">Photo quality when taking pictures</label><select class="in" id="s_photoQ">${[['standard','Standard – 1600 px, smallest files'],['high','High – 2560 px (recommended)'],['max','Maximum – 3200 px, largest files']].map(([k,n])=>`<option value="${k}" ${st.photoQ===k?'selected':''}>${n}</option>`).join('')}</select><p class="meta" style="margin:6px 0 0">Applies to new photos. Photos already taken keep the size they were taken at.</p>
  <label class="f">Logo</label><div class="row">${st.logo?`<img src="${esc(st.logo)}" alt="Logo" style="height:56px;border-radius:8px;background:#fff;padding:4px">`:''}<button class="btn small" id="logo">${st.logo?'Change':'Upload'} logo</button>${st.logo?'<button class="btn small ghost" id="nologo">Remove</button>':''}</div>
  <label class="f" for="s_disclaimer">Report limitations text</label><textarea class="in" id="s_disclaimer" style="min-height:130px">${esc(st.disclaimer)}</textarea></div>
  <h2>Team sync</h2><div class="card stack" id="syncCard">${cloud.key?`<p style="margin:0"><b>${cloud.state==='badkey'?'The sync passcode has changed. Disconnect and enter the new one.':'This device is connected to KMR team sync.'}</b></p><p class="meta" style="margin:0">Inspections, photos and these settings are shared with every device that uses the team passcode. You can keep working offline; changes upload when you have signal.${cloud.last?' Last synced '+new Date(cloud.last).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})+'.':''}${pushQ.size?' '+pushQ.size+' change'+(pushQ.size>1?'s':'')+' waiting to upload.':''}</p><div class="row"><button class="btn grow" id="syncNow">Sync now</button><button class="btn ghost grow" id="syncOff">Disconnect this device</button></div>`
@@ -537,11 +542,11 @@ function renderSettings(){const st=S.settings;
  <h2>Backup</h2><div class="card stack"><p class="meta" style="margin:0">A backup file is a copy of every inspection on this device, with photos.</p>
  <div class="row"><button class="btn grow" id="backup">Download backup</button><button class="btn grow" id="restore">Restore from backup</button></div></div>`;
  $('#back').onclick=()=>go({name:'home'});
- ['company','inspector','credentials','phone','email','web','reviewDays','disclaimer'].forEach(k=>{const i=$('#s_'+k);i.onchange=()=>{st[k]=k==='reviewDays'?Math.max(1,parseInt(i.value)||30):i.value;saveSettings();toast('Saved')}});
+ ['company','inspector','credentials','phone','email','web','reviewDays','disclaimer','photoQ'].forEach(k=>{const i=$('#s_'+k);i.onchange=()=>{st[k]=k==='reviewDays'?Math.max(1,parseInt(i.value)||30):i.value;saveSettings();toast('Saved')}});
  $('#logo').onclick=()=>{$('#logoIn').value='';$('#logoIn').click()};const nl=$('#nologo');if(nl)nl.onclick=async()=>{st.logo='';await saveSettings();render()};
  $('#backup').onclick=()=>saveFile('KMR SnagWise backup '+today()+'.json',JSON.stringify({app:'kmr-snagwise',v:1,settings:st,jobs:S.jobs}));
  $('#restore').onclick=()=>{$('#restoreIn').value='';$('#restoreIn').click()};
- const sn=$('#syncNow');if(sn)sn.onclick=async()=>{sn.disabled=true;await runPush();await pull();render()};
+ const sn=$('#syncNow');if(sn)sn.onclick=async()=>{sn.disabled=true;await runPush();await pull(true);render()};
  const so=$('#syncOff');if(so)so.onclick=()=>confirmSheet('Disconnect this device?',pushQ.size?'Some changes haven\'t uploaded yet and will stay on this device only.':'Inspections already on this device stay here; new changes won\'t be shared.',async()=>{await disconnectSync();render()});
  const on=$('#syncOn');if(on)on.onclick=async()=>{const k=$('#syncKey').value.trim();const m=$('#syncMsg');if(!k){m.textContent='Enter the passcode first.';return}on.disabled=true;m.textContent='Connecting…';const r=await connectSync(k);if(r==='ok'){toast('Connected to team sync');render()}else{on.disabled=false;m.textContent=r==='badkey'?'That passcode isn\'t right.':r==='nosync'?'Sync isn\'t switched on for this website yet.':'Couldn\'t reach the sync service. Check your connection and try again.'}}}
 
@@ -635,7 +640,8 @@ async function handleFiles(files){if(!photoTarget)return;const t=photoTarget;
  for(const f of [...files].slice(0,8)){try{t.arr.push(await compress(f))}catch(e){toast('Could not read that photo')}}t.done()}
 $('#photoIn').onchange=e=>handleFiles(e.target.files);$('#pickIn').onchange=e=>handleFiles(e.target.files);
 function loadImg(src){return new Promise((res,rej)=>{const i=new Image();i.onload=()=>res(i);i.onerror=rej;i.src=src})}
-async function compress(file,max=1600,q=.72){const url=URL.createObjectURL(file);try{const img=await loadImg(url);const k=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);const x=c.getContext('2d');x.drawImage(img,0,0,c.width,c.height);
+const PHOTOQ={standard:[1600,.8],high:[2560,.88],max:[3200,.92]};
+async function compress(file,max,q){const pq=PHOTOQ[S.settings.photoQ]||PHOTOQ.high;max=max||pq[0];q=q||pq[1];const url=URL.createObjectURL(file);try{const img=await loadImg(url);const k=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);const x=c.getContext('2d');x.drawImage(img,0,0,c.width,c.height);
  const stamp=new Date().toLocaleString('en-GB',{dateStyle:'medium',timeStyle:'short'});const fs=Math.max(14,Math.round(c.width/45));x.font=`600 ${fs}px Archivo,sans-serif`;const w=x.measureText(stamp).width;x.fillStyle='rgba(0,0,0,.55)';x.fillRect(c.width-w-fs*1.2,c.height-fs*1.9,w+fs*1.2,fs*1.9);x.fillStyle='#fff';x.fillText(stamp,c.width-w-fs*.6,c.height-fs*.6);
  return{id:uid(),data:c.toDataURL('image/jpeg',q),w:c.width,h:c.height,t:Date.now()}}finally{URL.revokeObjectURL(url)}}
 
@@ -654,7 +660,7 @@ function annotate(p,done){const prevClose=modal.innerHTML;
  modal.querySelectorAll('[data-tool]').forEach(b=>b.onclick=()=>{tool=b.dataset.tool;modal.querySelectorAll('[data-tool]').forEach(y=>y.setAttribute('aria-pressed',y===b))});
  $('#undo').onclick=()=>{shapes.pop();paint()};paint();
  $('#cancelA').onclick=()=>done();
- $('#doneA').onclick=()=>{if(shapes.length){p.data=cv.toDataURL('image/jpeg',.75);delete p.url;delete p.assetId;delete p.remote}done()}})}
+ $('#doneA').onclick=()=>{if(shapes.length){p.data=cv.toDataURL('image/jpeg',.9);delete p.url;delete p.assetId;delete p.remote}done()}})}
 async function toDataUrl(src){const b=await (await fetch(src)).blob();return await new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result);f.readAsDataURL(b)})}
 
 function dictate(btn,ta){if(!dictation)return;
@@ -681,7 +687,10 @@ async function makePdf(j){const btn=$('#pdf');btn.disabled=true;btn.textContent=
  catch(e){toast('Report could not be built – check your connection');console.error(e)}
  finally{const b=$('#pdf');if(b){b.disabled=false;b.textContent='Download PDF report'}}}
 const pdfTxt=v=>String(v==null?'':v).replace(/[‘’]/g,"'").replace(/[“”]/g,'"').replace(/…/g,'...').replace(/[^\x09\x0A\x0D\x20-\x7E -ÿ–—•€]/g,'');
-async function photoData(p){const src=imgSrc(p);if(!src)return null;try{const d=src.startsWith('data:')?src:await toDataUrl(src);const im=await loadImg(d);return{d,w:im.width,h:im.height}}catch(e){return null}}
+async function photoData(p,q){const src=imgSrc(p);if(!src)return null;try{let d=src.startsWith('data:')?src:await toDataUrl(src);let im=await loadImg(d);
+ if(q==='email'&&Math.max(im.width,im.height)>1200){const k=1200/Math.max(im.width,im.height);const c=document.createElement('canvas');c.width=Math.round(im.width*k);c.height=Math.round(im.height*k);c.getContext('2d').drawImage(im,0,0,c.width,c.height);d=c.toDataURL('image/jpeg',.72);return{d,w:c.width,h:c.height}}
+ return{d,w:im.width,h:im.height}}catch(e){return null}}
+function pdfSizeNote(j){const ps=allPhotos(j);if(!ps.length)return 'No photos on this job yet.';const full=ps.reduce((n,p)=>n+(p.data?p.data.length*.75:0),0);const mb=S.settings.pdfQ==='email'?ps.length*.15:full/1048576;return `${ps.length} photo${ps.length>1?'s':''} · PDF about ${mb<1?'1':Math.round(mb)} MB${S.settings.pdfQ!=='email'&&mb>20?'. Large for email: use a file-sharing link, or choose email-friendly.':''}`}
 async function buildPdf(j){const {jsPDF}=window.jspdf;const doc=new jsPDF({unit:'mm',format:'a4'});const st=S.settings,t=TYPES[j.type]||TYPES.snag,c=jobCounts(j),cv=coverage(j),rf=refMap(j),so=j.signoff||{};
  const W=210,M=16,CW=W-2*M,BOT=278;let y=M;
  const RED=[0,150,252],INK=[11,13,16],MUT=[91,99,108],LINE=[214,219,224],SOFT=[232,235,238],GREEN=[8,104,201],PC=[null,[196,18,47],[143,92,0],[91,99,108]];
@@ -742,9 +751,9 @@ async function buildPdf(j){const {jsPDF}=window.jspdf;const doc=new jsPDF({unit:
   if(a.length){need(20);tHead();a.forEach(tRow);
    const ph=[];a.forEach(s=>(s.photos||[]).forEach((p,k)=>ph.push({p,cap:`${rf.get(s.id)}${s.photos.length>1?String.fromCharCode(97+k):''}  ${s.title}`})));
    a.forEach(s=>(s.fixPhotos||[]).forEach(p=>ph.push({p,cap:`${rf.get(s.id)} after rectification`,fix:true})));
-   if(ph.length){y+=2;need(50);font(9,true,MUT);doc.text('Photographic evidence',M,y);y+=4;const pw=(CW-8)/3,phh=pw*.75;
-    for(let k=0;k<ph.length;k++){if(k%3===0){if(k)y+=phh+9;need(phh+9)}const x=M+(k%3)*(pw+4);const im=await photoData(ph[k].p);
-     if(im){const r=Math.min(pw/im.w,phh/im.h);try{doc.addImage(im.d,'JPEG',x,y,im.w*r,im.h*r)}catch(e){}}else{doc.setDrawColor(...LINE);doc.rect(x,y,pw,phh);font(8,false,MUT);doc.text('Photo unavailable',x+3,y+6)}
+   if(ph.length){const NC=+(S.settings.pdfPhotos||2),GAP=NC===1?0:5,pw=(CW-GAP*(NC-1))/NC,phh=NC===1?118:pw*.75;y+=2;need(phh+15);font(9,true,MUT);doc.text('Photographic evidence',M,y);y+=4;
+    for(let k=0;k<ph.length;k++){if(k%NC===0){if(k){y+=phh+9;need(phh+9)}}const x=M+(k%NC)*(pw+GAP);const im=await photoData(ph[k].p,S.settings.pdfQ);
+     if(im){const r=Math.min(pw/im.w,phh/im.h),dw=im.w*r,dh=im.h*r,ox=NC===1?(pw-dw)/2:0;try{doc.addImage(im.d,'JPEG',x+ox,y,dw,dh,'ph_'+ph[k].p.id+(S.settings.pdfQ||''),'NONE')}catch(e){}}else{doc.setDrawColor(...LINE);doc.rect(x,y,pw,phh);font(8,false,MUT);doc.text('Photo unavailable',x+3,y+6)}
      font(7.5,!!ph[k].fix,ph[k].fix?GREEN:INK);doc.text(split(ph[k].cap,pw).slice(0,2),x,y+phh+3.4)}
     y+=phh+10}}
   else if(insp.length||i===12)para('No defects recorded in this section.',9.5,false,GREEN);
